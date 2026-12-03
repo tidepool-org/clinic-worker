@@ -3,6 +3,7 @@ package redox_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"time"
 
@@ -34,7 +35,7 @@ var _ = Describe("NewOrderProcessor", func() {
 		clinicCtrl = gomock.NewController(GinkgoT())
 		clinicClient = clinics.NewMockClientWithResponsesInterface(clinicCtrl)
 		shorelineClient := &testRedox.ShorelineNoUser{Client: shoreline.NewMock("test")}
-		processor = redox.NewNewOrderProcessor(clinicClient, redoxClient, report.NewSampleReportGenerator(), shorelineClient, zap.NewNop().Sugar())
+		processor = redox.NewNewOrderProcessor(clinicClient, redoxClient, report.NewSampleReportGenerator(), shorelineClient, &testRedox.Seagull{}, zap.NewNop().Sugar())
 	})
 
 	Describe("ProcessOrder", func() {
@@ -659,7 +660,7 @@ var _ = Describe("NewOrderProcessor", func() {
 					StartDate: "2023-04-11T00:57:11Z",
 					EndDate:   "2023-04-25T00:57:11Z",
 				}
-				detail := redox.GetReportDetail([]string{"all"}, patient, clinic, reportingPeriod)
+				detail := redox.GetReportDetail([]string{"all"}, patient, clinic, reportingPeriod, "")
 				Expect(detail).To(Equal(expected))
 			})
 
@@ -673,7 +674,7 @@ var _ = Describe("NewOrderProcessor", func() {
 					EndDate:      "2023-04-25T00:57:11Z",
 					TimezoneName: "America/New_York",
 				}
-				detail := redox.GetReportDetail([]string{"all"}, patient, clinic, reportingPeriod)
+				detail := redox.GetReportDetail([]string{"all"}, patient, clinic, reportingPeriod, "")
 				Expect(detail).To(Equal(expected))
 			})
 
@@ -695,7 +696,7 @@ var _ = Describe("NewOrderProcessor", func() {
 						GlycemicRangesType:   "preset",
 						GlycemicRangesPreset: "adaStandard",
 					}
-					detail := redox.GetReportDetail([]string{"all"}, patient, clinic, reportingPeriod)
+					detail := redox.GetReportDetail([]string{"all"}, patient, clinic, reportingPeriod, "")
 					Expect(detail).To(Equal(expected))
 				})
 
@@ -732,10 +733,73 @@ var _ = Describe("NewOrderProcessor", func() {
 						GlycemicRangesType:       "custom",
 						GlycemicRangesThresholds: "name,My Custom Ranges,upperBound.value,6.380000,upperBound.units,mmol/L,inclusive,false,name,My Custom Ranges,upperBound.value,7.700000,upperBound.units,mmol/L,inclusive,true",
 					}
-					detail := redox.GetReportDetail([]string{"all"}, patient, clinic, reportingPeriod)
+					detail := redox.GetReportDetail([]string{"all"}, patient, clinic, reportingPeriod, "")
 					Expect(detail).To(Equal(expected))
 				})
 			})
+
+			It("adds the clinic's current names for the patient's tags and sites, dropping stale ones", func() {
+				patient.Tags = &[]string{"2", "3"}
+				clinic.Sites = []clinics.SiteV1{{Id: "s1", Name: "North"}, {Id: "s2", Name: "South"}}
+				patient.Sites = []clinics.SiteV1{{Id: "s2", Name: "Old South"}, {Id: "s3", Name: "East"}}
+				detail := redox.GetReportDetail([]string{"all"}, patient, clinic, reportingPeriod, "")
+				Expect(detail.PatientTags).To(Equal([]string{"ADULT"}))
+				Expect(detail.Sites).To(Equal([]string{"South"}))
+			})
+
+			It("adds a saved site change type", func() {
+				detail := redox.GetReportDetail([]string{"all"}, patient, clinic, reportingPeriod, "tubingPrime")
+				Expect(detail.SiteChangeSource).To(Equal("tubingPrime"))
+			})
+
+			It("ignores an unknown site change type", func() {
+				detail := redox.GetReportDetail([]string{"all"}, patient, clinic, reportingPeriod, "junk")
+				Expect(detail.SiteChangeSource).To(BeEmpty())
+			})
+		})
+	})
+
+	Describe("SendSummaryAndReport", func() {
+		var generator *testRedox.ReportGenerator
+		var seagull *testRedox.Seagull
+		var params redox.SummaryAndReportParameters
+
+		BeforeEach(func() {
+			generator = &testRedox.ReportGenerator{}
+			seagull = &testRedox.Seagull{}
+			processor = redox.NewNewOrderProcessor(clinicClient, redoxClient, generator, shoreline.NewMock("test"), seagull, zap.NewNop().Sugar())
+
+			params = redox.SummaryAndReportParameters{}
+			orderFixture, err := test.LoadFixture("test/fixtures/subscriptionorder.json")
+			Expect(err).ToNot(HaveOccurred())
+			Expect(json.Unmarshal(orderFixture, &params.Order)).To(Succeed())
+			matchFixture, err := test.LoadFixture("test/fixtures/subscriptionmatchresponse.json")
+			Expect(err).ToNot(HaveOccurred())
+			Expect(json.Unmarshal(matchFixture, &params.Match)).To(Succeed())
+		})
+
+		It("sends the patient's saved site change type to the report", func() {
+			seagull.Settings = `{"siteChangeSource":"tubingPrime"}`
+			Expect(processor.SendSummaryAndReport(context.Background(), params)).To(Succeed())
+			Expect(generator.Parameters).To(HaveLen(1))
+			Expect(generator.Parameters[0].ReportDetail.SiteChangeSource).To(Equal("tubingPrime"))
+		})
+
+		It("sends the report without a site change type when the settings can't be read", func() {
+			seagull.Err = errors.New("seagull error")
+			Expect(processor.SendSummaryAndReport(context.Background(), params)).To(Succeed())
+			Expect(generator.Parameters).To(HaveLen(1))
+			Expect(generator.Parameters[0].ReportDetail.SiteChangeSource).To(BeEmpty())
+		})
+
+		It("sends the report without a site change type when the settings read outlasts the timeout", func() {
+			DeferCleanup(redox.SetUserSettingsTimeout(50 * time.Millisecond))
+			seagull.Settings = `{"siteChangeSource":"tubingPrime"}`
+			seagull.Block = make(chan struct{})
+			DeferCleanup(func() { close(seagull.Block) })
+			Expect(processor.SendSummaryAndReport(context.Background(), params)).To(Succeed())
+			Expect(generator.Parameters).To(HaveLen(1))
+			Expect(generator.Parameters[0].ReportDetail.SiteChangeSource).To(BeEmpty())
 		})
 	})
 
