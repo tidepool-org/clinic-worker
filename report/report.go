@@ -117,6 +117,12 @@ type ReportDetail struct {
 	// alternating fashion of the fields of a [patients.GlycemicRangeThreshold].
 	// E.g., `name,foo,upperBound.value,7.000000`
 	GlycemicRangesThresholds string `json:"glycemicRangeThresholds,omitempty"`
+	// PatientTags and Sites are the names of the patient's tags and sites.
+	PatientTags []string `json:"patientTags,omitempty"`
+	Sites       []string `json:"sites,omitempty"`
+	// SiteChangeSource is the site change type the patient saved in their
+	// settings.
+	SiteChangeSource string `json:"siteChangeSource,omitempty"`
 }
 
 type Report struct {

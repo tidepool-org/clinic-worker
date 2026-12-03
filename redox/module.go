@@ -26,9 +26,11 @@ var Module = fx.Provide(
 	},
 )
 
-const (
-	defaultTimeout = 180 * time.Second
-)
+const defaultTimeout = 180 * time.Second
+
+// userSettingsTimeout is how long a report waits for the patient's
+// settings before it is generated without the saved site change type.
+var userSettingsTimeout = 10 * time.Second
 
 var retryOptions = cdc.RetryOptions{
 	Attempts:  3,

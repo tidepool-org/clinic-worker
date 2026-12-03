@@ -34,7 +34,7 @@ var _ = Describe("ScheduledSummaryAndReportProcessor", func() {
 		clinicCtrl = gomock.NewController(GinkgoT())
 		clinicClient = clinics.NewMockClientWithResponsesInterface(clinicCtrl)
 		shorelineClient := shoreline.NewMock("test")
-		processor := redox.NewNewOrderProcessor(clinicClient, redoxClient, report.NewSampleReportGenerator(), shorelineClient, zap.NewNop().Sugar())
+		processor := redox.NewNewOrderProcessor(clinicClient, redoxClient, report.NewSampleReportGenerator(), shorelineClient, &testRedox.Seagull{}, zap.NewNop().Sugar())
 		scheduledProcessor = redox.NewScheduledSummaryAndReportProcessor(processor, clinicClient, zap.NewNop().Sugar())
 	})
 

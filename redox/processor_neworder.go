@@ -16,6 +16,7 @@ import (
 	"github.com/tidepool-org/clinic-worker/report"
 	clinics "github.com/tidepool-org/clinic/client"
 	models "github.com/tidepool-org/clinic/redox_models"
+	"github.com/tidepool-org/go-common/clients"
 	"github.com/tidepool-org/go-common/clients/shoreline"
 	"github.com/tidepool-org/go-common/clients/status"
 	"go.uber.org/zap"
@@ -72,15 +73,17 @@ type newOrderProcessor struct {
 	client          Client
 	reportGenerator report.Generator
 	shorelineClient shoreline.Client
+	seagull         clients.Seagull
 }
 
-func NewNewOrderProcessor(clinics clinics.ClientWithResponsesInterface, redox Client, reportGenerator report.Generator, shorelineClient shoreline.Client, logger *zap.SugaredLogger) NewOrderProcessor {
+func NewNewOrderProcessor(clinics clinics.ClientWithResponsesInterface, redox Client, reportGenerator report.Generator, shorelineClient shoreline.Client, seagull clients.Seagull, logger *zap.SugaredLogger) NewOrderProcessor {
 	return &newOrderProcessor{
 		logger:          logger,
 		clinics:         clinics,
 		client:          redox,
 		reportGenerator: reportGenerator,
 		shorelineClient: shorelineClient,
+		seagull:         seagull,
 	}
 }
 
@@ -630,13 +633,14 @@ func (o *newOrderProcessor) createReportNote(ctx context.Context, params Summary
 		notes.SetComponents(notecomponents)
 	}
 
+	siteChangeSource := o.getSiteChangeSource(ctx, params.Match.Clinic.Id, *patient.Id)
 	reportParameters := report.Parameters{
 		UserDetail: report.UserDetail{
 			UserId:      *patient.Id,
 			FullName:    patient.FullName,
 			DateOfBirth: patient.BirthDate.String(),
 		},
-		ReportDetail: GetReportDetail([]string{"all"}, patient, params.Match.Clinic, reportingPeriod),
+		ReportDetail: GetReportDetail([]string{"all"}, patient, params.Match.Clinic, reportingPeriod, siteChangeSource),
 	}
 	if params.Match.Clinic.Id != nil {
 		reportParameters.ClinicId = *params.Match.Clinic.Id
@@ -959,7 +963,39 @@ func ProcedureCodesMatch(code string, configuration *string) bool {
 	return code == *configuration
 }
 
-func GetReportDetail(reports []string, patient clinics.PatientV1, clinic clinics.ClinicV1, reportingPeriod *report.PeriodBounds) report.ReportDetail {
+// getSiteChangeSource returns the patient's saved site change type. It returns
+// an empty string if the settings can't be read within userSettingsTimeout.
+func (o *newOrderProcessor) getSiteChangeSource(ctx context.Context, clinicId *string, patientId string) string {
+	ctx, cancel := context.WithTimeout(ctx, userSettingsTimeout)
+	defer cancel()
+
+	type result struct {
+		siteChangeSource string
+		err              error
+	}
+	results := make(chan result, 1)
+	go func() {
+		var settings struct {
+			SiteChangeSource string `json:"siteChangeSource"`
+		}
+		err := o.seagull.GetCollection(patientId, "settings", o.shorelineClient.TokenProvide(), &settings)
+		results <- result{settings.SiteChangeSource, err}
+	}()
+
+	var res result
+	select {
+	case res = <-results:
+	case <-ctx.Done():
+		res.err = ctx.Err()
+	}
+	if res.err != nil {
+		o.logger.Errorw("unable to get user settings", "clinicId", clinicId, "patientId", patientId, "error", res.err)
+		return ""
+	}
+	return res.siteChangeSource
+}
+
+func GetReportDetail(reports []string, patient clinics.PatientV1, clinic clinics.ClinicV1, reportingPeriod *report.PeriodBounds, siteChangeSource string) report.ReportDetail {
 	detail := report.ReportDetail{
 		Reports: slices.Clone(reports),
 	}
@@ -996,5 +1032,38 @@ func GetReportDetail(reports []string, patient clinics.PatientV1, clinic clinics
 	if clinic.PreferredBgUnits != "" {
 		detail.BgUnits = string(clinic.PreferredBgUnits)
 	}
+	detail.PatientTags = getPatientTagNames(patient, clinic)
+	detail.Sites = getSiteNames(patient, clinic)
+	switch siteChangeSource {
+	case "cannulaPrime", "reservoirChange", "tubingPrime":
+		detail.SiteChangeSource = siteChangeSource
+	}
 	return detail
+}
+
+// getPatientTagNames returns the names of the patient's tags, dropping any
+// that no longer exist on the clinic.
+func getPatientTagNames(patient clinics.PatientV1, clinic clinics.ClinicV1) []string {
+	if patient.Tags == nil || clinic.PatientTags == nil {
+		return nil
+	}
+	var names []string
+	for _, tag := range *clinic.PatientTags {
+		if slices.Contains(*patient.Tags, *tag.Id) {
+			names = append(names, tag.Name)
+		}
+	}
+	return names
+}
+
+// getSiteNames returns the clinic's current names for the patient's sites,
+// dropping any that no longer exist on the clinic.
+func getSiteNames(patient clinics.PatientV1, clinic clinics.ClinicV1) []string {
+	var names []string
+	for _, site := range clinic.Sites {
+		if slices.ContainsFunc(patient.Sites, func(s clinics.SiteV1) bool { return s.Id == site.Id }) {
+			names = append(names, site.Name)
+		}
+	}
+	return names
 }
