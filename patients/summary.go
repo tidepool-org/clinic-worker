@@ -1,9 +1,19 @@
 package patients
 
 import (
+	"math"
+
 	clinics "github.com/tidepool-org/clinic/client"
 	summaries "github.com/tidepool-org/go-common/clients/summary"
 )
+
+// sufficientSingleDayUse reports whether percent, the fraction of a day with CGM data,
+// rounds half to even to at least 70%. That is where the clinic service's TIDE report draws
+// the line for low CGM wear, so a day that qualifies is reported with the time in range
+// percentages the other TIDE categories need.
+func sufficientSingleDayUse(percent float64) bool {
+	return math.RoundToEven(percent*100) >= 70
+}
 
 func ExportCGMPeriod(period summaries.GlucosePeriodV5, i int) clinics.CgmPeriodV1 {
 	destPeriod := clinics.CgmPeriodV1{
@@ -84,7 +94,8 @@ func ExportCGMPeriod(period summaries.GlucosePeriodV5, i int) clinics.CgmPeriodV
 
 	// The following provides concessions to allow patient list sorting and filtering according to
 	// certain eligibility requirements, notably:
-	// - TIR percent only is visible in the frontend if >1d of data, or 70% cgm use on single day metrics
+	// - TIR percent only is visible in the frontend if >1d of data, or 70% cgm use on
+	//   single day metrics, rounded half to even as the frontend displays it
 	// - GMI requires >70% cgm use
 	// - All percentages should be nil if 0 TotalRecords, as they would have been before schema v5
 	// - All delta percentages should be nil if both periods do not fulfill their respective requirements above
@@ -105,7 +116,8 @@ func ExportCGMPeriod(period summaries.GlucosePeriodV5, i int) clinics.CgmPeriodV
 
 		// if we are storing under 1d, apply 70% rule to TimeIn*
 		// if we are storing over 1d, check for 24h cgm use
-		if (i <= 1 && *destPeriod.TimeCGMUsePercent > 0.7) || (i > 1 && *destPeriod.TimeCGMUseMinutes > 1440) {
+		if (i <= 1 && sufficientSingleDayUse(*destPeriod.TimeCGMUsePercent)) ||
+			(i > 1 && *destPeriod.TimeCGMUseMinutes > 1440) {
 			destPeriod.HasTimeInTargetPercent = true
 			destPeriod.TimeInTargetPercent = &period.InTarget.Percent
 
@@ -131,7 +143,8 @@ func ExportCGMPeriod(period summaries.GlucosePeriodV5, i int) clinics.CgmPeriodV
 			destPeriod.TimeInAnyHighPercent = &period.InAnyHigh.Percent
 
 			// add deltas if delta period fulfills requirements as well
-			if (i <= 1 && deltaPeriodTimeCGMUsePercent > 0.7) || (i > 1 && deltaPeriodTimeCGMUseMinutes > 1440) {
+			if (i <= 1 && sufficientSingleDayUse(deltaPeriodTimeCGMUsePercent)) ||
+				(i > 1 && deltaPeriodTimeCGMUseMinutes > 1440) {
 				destPeriod.TimeInTargetPercentDelta = &period.Delta.InTarget.Percent
 				destPeriod.TimeInLowPercentDelta = &period.Delta.InLow.Percent
 				destPeriod.TimeInVeryLowPercentDelta = &period.Delta.InVeryLow.Percent
